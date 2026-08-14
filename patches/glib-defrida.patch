@@ -1,70 +1,3 @@
-diff --git a/gio/gdbusauth.c b/gio/gdbusauth.c
-index 65e4d25..5dc9080 100644
---- a/gio/gdbusauth.c
-+++ b/gio/gdbusauth.c
-@@ -652,7 +652,7 @@ _g_dbus_auth_run_client (GDBusAuth     *auth,
-           debug_print ("CLIENT: WaitingForReject, read '%s'", line);
- 
-         choose_mechanism:
--          if (!g_str_has_prefix (line, "REJECTED "))
-+          if (!g_str_has_prefix (line, "DENIED "))
-             {
-               g_set_error (error,
-                            G_IO_ERROR,
-@@ -664,7 +664,7 @@ _g_dbus_auth_run_client (GDBusAuth     *auth,
-             }
-           if (supported_auth_mechs == NULL)
-             {
--              supported_auth_mechs = g_strsplit (line + sizeof ("REJECTED ") - 1, " ", 0);
-+              supported_auth_mechs = g_strsplit (line + sizeof ("DENIED ") - 1, " ", 0);
- #if 0
-               for (n = 0; supported_auth_mechs != NULL && supported_auth_mechs[n] != NULL; n++)
-                 g_printerr ("supported_auth_mechs[%d] = '%s'\n", n, supported_auth_mechs[n]);
-@@ -726,7 +726,7 @@ _g_dbus_auth_run_client (GDBusAuth     *auth,
-                   goto out;
-                 }
-             }
--          else if (g_str_has_prefix (line, "REJECTED "))
-+          else if (g_str_has_prefix (line, "DENIED "))
-             {
-               goto choose_mechanism;
-             }
-@@ -840,7 +840,7 @@ _g_dbus_auth_run_client (GDBusAuth     *auth,
-                 }
-               state = CLIENT_STATE_WAITING_FOR_OK;
-             }
--          else if (g_str_has_prefix (line, "REJECTED "))
-+          else if (g_str_has_prefix (line, "DENIED "))
-             {
-               /* could be the chosen authentication method just doesn't work. Try
-                * another one...
-@@ -1064,7 +1064,7 @@ _g_dbus_auth_run_server (GDBusAuth              *auth,
-             goto out;
-           if (g_strcmp0 (line, "AUTH") == 0)
-             {
--              s = get_auth_mechanisms (auth, allow_anonymous, "REJECTED ", "\r\n", " ");
-+              s = get_auth_mechanisms (auth, allow_anonymous, "DENIED ", "\r\n", " ");
-               debug_print ("SERVER: writing '%s'", s);
-               if (!g_data_output_stream_put_string (dos, s, cancellable, error))
-                 {
-@@ -1120,7 +1120,7 @@ _g_dbus_auth_run_server (GDBusAuth              *auth,
-                 {
-                   /* We don't support this auth mechanism */
-                   g_strfreev (tokens);
--                  s = get_auth_mechanisms (auth, allow_anonymous, "REJECTED ", "\r\n", " ");
-+                  s = get_auth_mechanisms (auth, allow_anonymous, "DENIED ", "\r\n", " ");
-                   debug_print ("SERVER: writing '%s'", s);
-                   if (!g_data_output_stream_put_string (dos, s, cancellable, error))
-                     {
-@@ -1205,7 +1205,7 @@ _g_dbus_auth_run_server (GDBusAuth              *auth,
-                       break;
- 
-                     case G_DBUS_AUTH_MECHANISM_STATE_REJECTED:
--                      s = get_auth_mechanisms (auth, allow_anonymous, "REJECTED ", "\r\n", " ");
-+                      s = get_auth_mechanisms (auth, allow_anonymous, "DENIED ", "\r\n", " ");
-                       debug_print ("SERVER: writing '%s'", s);
-                       if (!g_data_output_stream_put_string (dos, s, cancellable, error))
-                         {
 diff --git a/gio/gdbusprivate.c b/gio/gdbusprivate.c
 index 545072b..d43f31e 100644
 --- a/gio/gdbusprivate.c
@@ -79,10 +12,10 @@ index 545072b..d43f31e 100644
                                 data);
  }
 diff --git a/glib/gmain.c b/glib/gmain.c
-index 4d92e6f..2b49f70 100644
+index 0626c95..4d343ec 100644
 --- a/glib/gmain.c
 +++ b/glib/gmain.c
-@@ -6820,7 +6820,7 @@ glib_worker_start (void)
+@@ -6785,7 +6785,7 @@ glib_worker_start (void)
  
    glib_worker_running = TRUE;
  

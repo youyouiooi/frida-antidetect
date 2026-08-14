@@ -1,0 +1,62 @@
+name: build-windows-client
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+
+env:
+  FRIDA_VERSION: "16.7.19"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout (补丁脚本 + 工具)
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 拉取 frida 源码 + 子模块
+        run: |
+          git clone --depth 1 --branch "$env:FRIDA_VERSION" https://github.com/frida/frida.git "$env:RUNNER_TEMP\frida"
+          cd "$env:RUNNER_TEMP\frida"
+          git clone --depth 1 --branch "$env:FRIDA_VERSION" https://github.com/frida/frida-core.git subprojects\frida-core
+          git clone --depth 1 --branch "$env:FRIDA_VERSION" https://github.com/frida/frida-gum.git  subprojects\frida-gum
+          git clone --depth 1 --branch "$env:FRIDA_VERSION" https://github.com/frida/frida-python.git subprojects\frida-python
+          git submodule update --init --depth 1 releng
+          "FRIDA_DIR=$env:RUNNER_TEMP\frida" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 应用去特征补丁 (frida-core / frida-gum)
+        run: |
+          Copy-Item "$env:GITHUB_WORKSPACE\de-frida.py" "$env:FRIDA_DIR\de-frida.py"
+          python "$env:FRIDA_DIR\de-frida.py"
+
+      - name: 构建 windows-x86_64 (客户端，预编译 SDK)
+        run: |
+          cd "$env:FRIDA_DIR"
+          .\configure --host=windows-x86_64 -- --force-fallback-for=capstone
+          .\make
+
+      - name: 打包 python 客户端 wheel
+        run: |
+          python -m pip install --upgrade wheel setuptools
+          $pyd = Get-ChildItem -Path "$env:FRIDA_DIR\build" -Recurse -Filter "_frida*.pyd" | Select-Object -First 1
+          if (-not $pyd) { throw "找不到 _frida.pyd" }
+          Write-Host "使用预编译(patch 版)的扩展: $($pyd.FullName)"
+          $env:FRIDA_EXTENSION = $pyd.FullName
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\wheels" | Out-Null
+          cd "$env:FRIDA_DIR\subprojects\frida-python"
+          pip wheel --no-build-isolation -w "$env:GITHUB_WORKSPACE\wheels" --no-deps .
+
+      - name: 上传客户端
+        uses: actions/upload-artifact@v4
+        with:
+          name: frida-client-windows
+          path: wheels/*.whl
+          retention-days: 7

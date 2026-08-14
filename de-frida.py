@@ -12,9 +12,7 @@ de-frida.py — Frida 16.7.19 全量去特征补丁脚本（HLuda 风格）
   3. D-Bus 总线名/路径  re.frida.* 与 /re/frida/*
   4. 线程名            frida-* 前缀、gum-js-loop、gmain、gdbus
   5. 进程名(prgname)   "frida" -> "gsvc"  (同时消除 glib 的 pool-frida 线程名)
-  6. D-Bus 认证回包     REJECTED -> DENIED  (glib gdbus)
-  7. CModule 虚拟路径/段 /frida, .frida
-  8. 其它杂项           frida-error-quark、gadget 配置键、默认脚本名
+  6. 其它杂项           frida-error-quark、gadget 配置键、默认脚本名
 
 用法：
   python de-frida.py            # 应用全部补丁（frida-core/frida-gum + glib-src）
@@ -83,13 +81,6 @@ REPLACEMENTS = [
     ("frida_dylib_range=",   "gsvc_dylib_range="),
     ("frida_gadget_config=", "gsvc_gadget_config="),
 
-    # --- CModule 虚拟 include 路径与 ELF 段名 ---
-    ("-isystem /frida ",        "-isystem /gsvc "),
-    ("-isystem /frida/capstone ", "-isystem /gsvc/capstone "),
-    ('"/frida/"',               '"/gsvc/"'),
-    ("--only-section=.frida",   "--only-section=.gsvc"),
-    (".frida 0x%zx",            ".gsvc 0x%zx"),
-
     # --- Android 注入器抽象 unix socket 名 (frida:<package>) ---
     ('"frida:"',               '"gsvc:"'),
 
@@ -108,15 +99,37 @@ REPLACEMENTS = [
     ("re/frida/Helper.java",    "re/gsvc/Helper.java"),
     ("build/frida-helper.",     "build/gsvc-helper."),
     ("re.frida.Helper",         "re.gsvc.Helper"),
+
+    # --- BUG-3: abstract socket 名 (frida-<uuid>) ---
+    # 注1: 只改 "frida-"(TemporaryFile.make_name)。不能加 "frida-helper-32/64"(会改 embed-helper.py
+    #      生成的 get_frida_helper_32_blob 方法名, 与调用处不一致导致编译错), 也不能加 "frida-helper"
+    #      (会改 compat/build.py 的 HELPER_TARGET meson 目标名)
+    # 注2: 不能加 '"/frida"' 裸前缀(会误伤 gumcmodule.c 的 CModule 虚拟路径 "/frida/", 破坏 Java
+    #      bridge include 路径)。必须带连字符 '"/frida-"' 精确匹配 socket 路径。
+    ('"frida-"',                '"gsvc-"'),            # TemporaryFile.make_name -> frida-<uuid>
+    ('"/frida-"',               '"/gsvc-"'),           # helper/backend 抽象 socket: "/frida-" + Uuid (BUG-3 残留)
+
+    # --- BUG-4: User-Agent / Server 头 (Frida/ -> Gsvc/) ---
+    # 注: 不能加 '"Frida"' (裸软件名), 会改 gumquickcore.c 的 JS_DefinePropertyValueStr("Frida",...)
+    #     —— 那是 agent 的 JS 全局名, 改了会导致运行时 "Frida is not defined"
+    ('"Frida/"',                '"Gsvc/"'),            # User-Agent / Server 头
+
+    # --- BUG-7: agent memfd 名 (frida-agent-<arch>.so) —— 读 /proc/self/maps 的 app 会检测 ---
+    ("frida-agent-<arch>.so",   "gsvc-agent-<arch>.so"),
+    ("frida-agent-32.so",       "gsvc-agent-32.so"),
+    ("frida-agent-64.so",       "gsvc-agent-64.so"),
+    ("frida-agent-arm.so",      "gsvc-agent-arm.so"),
+    ("frida-agent-arm64.so",    "gsvc-agent-arm64.so"),
+    ("frida-agent-raw.so",      "gsvc-agent-raw.so"),
 ]
 
 # ---------------------------------------------------------------------------
-# glib 专用替换（仅字符串字面量，不碰 g_main_* / g_dbus_* / *REJECTED 标识符）
+# glib 专用替换（仅字符串字面量，不碰 g_main_* / g_dbus_* 标识符）
+# 注：REJECTED（D-Bus 认证回包）刻意不改，以保持客户端/服务端握手一致
 # ---------------------------------------------------------------------------
 GLIB_REPLACEMENTS = [
     ('g_thread_new ("gmain"', 'g_thread_new ("evtloop"'),   # glib/gmain.c
     ('g_thread_new ("gdbus"', 'g_thread_new ("ipcbus"'),    # gio/gdbusprivate.c
-    ('"REJECTED "', '"DENIED "'),                            # gio/gdbusauth.c 线协议
 ]
 
 

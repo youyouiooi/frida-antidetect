@@ -6,14 +6,14 @@ on:
     branches: [main]
 
 env:
-  ANDROID_HOME: /usr/local/lib/android/sdk
-  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-  ANDROID_NDK_VERSION: r25b
   FRIDA_VERSION: "16.7.19"
-  GLIB_COMMIT: b9f6f85b99e98ae7e1cef633577458c818f7a836
 
 jobs:
-  build:
+  # =====================================================================
+  # Android frida-server —— 独立 job，永远上传 frida-server 产物，
+  # 不受客户端构建失败影响。包含 stdarg.h/stddef.h 补丁（Java bridge CModule）。
+  # =====================================================================
+  android-server:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (补丁脚本 + 工具)
@@ -25,6 +25,7 @@ jobs:
           cd "$RUNNER_TEMP/frida"
           git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-core.git subprojects/frida-core
           git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-gum.git  subprojects/frida-gum
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-python.git subprojects/frida-python
           git submodule update --init --depth 1 releng
           echo "FRIDA_DIR=$RUNNER_TEMP/frida" >> "$GITHUB_ENV"
 
@@ -35,6 +36,14 @@ jobs:
           # helper 目录重命名
           H="$FRIDA_DIR/subprojects/frida-core/src/droidy/helper"
           [ -d "$H/re/frida" ] && mv "$H/re/frida" "$H/re/gsvc" || true
+          # BUG-3: helper 进程自己的 memfd 名 (frida-helper-32/64) —— 不能进 de-frida.py 全表
+          #        (会误伤 embed-helper.py 的资源文件名, 破坏 get_frida_helper_XX_blob 访问器)。
+          #        这里只改 frida-helper-process.vala 里的 memfd 名字面量 (运行时 /proc/self/maps 可见)。
+          HPR="$FRIDA_DIR/subprojects/frida-core/src/linux/frida-helper-process.vala"
+          sed -i 's/make_temporary_helper ("frida-helper-32"/make_temporary_helper ("gsvc-helper-32"/' "$HPR"
+          sed -i 's/make_temporary_helper ("frida-helper-64"/make_temporary_helper ("gsvc-helper-64"/' "$HPR"
+          grep -q 'make_temporary_helper ("gsvc-helper-32"' "$HPR" && echo "helper memfd: gsvc-helper-32 OK"
+          grep -q 'make_temporary_helper ("gsvc-helper-64"' "$HPR" && echo "helper memfd: gsvc-helper-64 OK"
 
       - name: 重新生成 Android helper dex (需要 SDK，在清理磁盘前做)
         run: |
@@ -53,7 +62,7 @@ jobs:
 
       - name: 给 glib 打去特征补丁 (meson wrap 子项目路径)
         run: |
-          # glib 由 meson 的 glib.wrap 克隆到 $FRIDA_DIR/subprojects/glib（不是 deps 目录）
+          # glib 由 meson 的 glib.wrap 克隆到 $FRIDA_DIR/subprojects/glib
           GLIB_COMMIT=$(grep -A4 '^\[glib\]' "$FRIDA_DIR/releng/deps.toml" | grep '^version' | sed 's/version = "\([0-9a-f]*\)"/\1/')
           echo "glib commit: $GLIB_COMMIT"
           GLIB_SRC="$FRIDA_DIR/subprojects/glib"
@@ -63,14 +72,11 @@ jobs:
             git -C "$GLIB_SRC" fetch --depth 1 origin "$GLIB_COMMIT"
             git -C "$GLIB_SRC" checkout -q "$GLIB_COMMIT"
           fi
-          # 直接 sed 字符串替换（不依赖补丁上下文）
+          # 只改线程名 gmain/gdbus；REJECTED 刻意不改（保证客户端/服务端 D-Bus 握手一致）
           sed -i 's/g_thread_new ("gmain"/g_thread_new ("evtloop"/' "$GLIB_SRC/glib/gmain.c"
           sed -i 's/g_thread_new ("gdbus"/g_thread_new ("ipcbus"/' "$GLIB_SRC/gio/gdbusprivate.c"
-          sed -i 's/"REJECTED "/"DENIED "/g' "$GLIB_SRC/gio/gdbusauth.c"
-          # 强制校验
           grep -q 'g_thread_new ("evtloop"' "$GLIB_SRC/glib/gmain.c" && echo "glib: evtloop OK"
           grep -q 'g_thread_new ("ipcbus"' "$GLIB_SRC/gio/gdbusprivate.c" && echo "glib: ipcbus OK"
-          grep -q '"DENIED "' "$GLIB_SRC/gio/gdbusauth.c" && echo "glib: DENIED OK"
 
       - name: 安装构建依赖 (python3-dev + 源码编译 deps 所需工具)
         run: |
@@ -78,43 +84,151 @@ jobs:
           sudo apt-get install -y -qq python3-dev libpython3-dev python3-setuptools python3-wheel \
             gperf bison flex gettext pkg-config cmake libtool autoconf automake
 
+      - name: 修复 pyconfig.h 路径 (frida-python wheel 构建检测到 /usr/lib/include)
+        run: |
+          sudo mkdir -p /usr/lib/include/x86_64-linux-gnu
+          sudo ln -sf /usr/include/python3.12 /usr/lib/include/python3.12 2>/dev/null || true
+          sudo ln -sf /usr/include/x86_64-linux-gnu/python3.12 /usr/lib/include/x86_64-linux-gnu/python3.12 2>/dev/null || true
+
       - name: 安装 Android NDK (r25b) 并设置 ANDROID_NDK_ROOT
         id: setup-ndk
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
+          ndk-version: r25b
 
       - name: 写入 ANDROID_NDK_ROOT
         run: echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+
+      - name: 修复 Java bridge CModule 缺 stdarg.h/stddef.h (仅 android, 内容与 tinycc 官方头一致)
+        run: |
+          # Android 构建的 libtcc_incdir 解析不到 tinycc 的 include 头，导致 gum_cmodule_headers
+          # 里缺 stdarg.h/stddef.h，Java bridge 的 CModule 编译失败 ("stdarg.h not found")。
+          # 补两个最小头文件进 cmodule-tcc 并注册进 gumjs_headers。
+          # 注意：只在 android job 打这个补丁。linux 构建自带 tinycc 头，打了会 duplicate 冲突。
+          D="$FRIDA_DIR/subprojects/frida-gum/bindings/gumjs/runtime/cmodule-tcc"
+          cat > "$D/stdarg.h" << 'EOF'
+          #ifndef _STDARG_H
+          #define _STDARG_H
+          typedef __builtin_va_list va_list;
+          #define va_start __builtin_va_start
+          #define va_arg __builtin_va_arg
+          #define va_copy __builtin_va_copy
+          #define va_end __builtin_va_end
+          typedef va_list __gnuc_va_list;
+          #define _VA_LIST_DEFINED
+          #endif
+          EOF
+          cat > "$D/stddef.h" << 'EOF'
+          #ifndef _STDDEF_H
+          #define _STDDEF_H
+          typedef __SIZE_TYPE__ size_t;
+          typedef __PTRDIFF_TYPE__ ssize_t;
+          typedef __WCHAR_TYPE__ wchar_t;
+          typedef __PTRDIFF_TYPE__ ptrdiff_t;
+          typedef __PTRDIFF_TYPE__ intptr_t;
+          typedef __SIZE_TYPE__ uintptr_t;
+          #ifndef __int8_t_defined
+          #define __int8_t_defined
+          typedef signed char int8_t;
+          typedef signed short int int16_t;
+          typedef signed int int32_t;
+          typedef signed long long int int64_t;
+          typedef unsigned char uint8_t;
+          typedef unsigned short int uint16_t;
+          typedef unsigned int uint32_t;
+          typedef unsigned long long int uint64_t;
+          #endif
+          #ifndef NULL
+          #define NULL ((void*)0)
+          #endif
+          #undef offsetof
+          #define offsetof(type, field) ((size_t)&((type *)0)->field)
+          void *alloca(size_t size);
+          #endif
+          EOF
+          M="$FRIDA_DIR/subprojects/frida-gum/bindings/gumjs/meson.build"
+          grep -q "'cmodule-tcc' / 'stdarg.h'" "$M" || sed -i "s|'runtime' / 'cmodule-tcc' / 'inttypes.h',|'runtime' / 'cmodule-tcc' / 'inttypes.h',\n  'runtime' / 'cmodule-tcc' / 'stdarg.h',\n  'runtime' / 'cmodule-tcc' / 'stddef.h',|" "$M"
+          if grep -q "'cmodule-tcc' / 'stdarg.h'" "$M"; then
+            echo "stdarg.h/stddef.h 已注册进 gumjs_headers"
+          else
+            echo "::error::stdarg.h 注册失败，meson.build 未命中"
+            exit 1
+          fi
 
       - name: 构建 android-arm64 (frida-server)
         run: |
           cd "$FRIDA_DIR"
           ./configure --without-prebuilds=sdk:host --disable-gadget --host=android-arm64
           make
-          mv build build-android
+
+      - name: 收集 frida-server 产物
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          find "$FRIDA_DIR/build" -name 'frida-server*' -type f -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
+          ls -lh "$GITHUB_WORKSPACE/artifacts/"
+
+      - name: 上传 android 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: frida-server-android
+          path: artifacts/
+          retention-days: 7
+
+  # =====================================================================
+  # Linux 客户端 wheel —— 独立 job，不打 stdarg.h 补丁（linux 构建自带 tinycc 头），
+  # 单独产出 wheel，与 android-server 并行，互不影响。
+  # =====================================================================
+  linux-client:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (补丁脚本 + 工具)
+        uses: actions/checkout@v4
+
+      - name: 拉取 frida 源码 + 子模块
+        run: |
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida.git "$RUNNER_TEMP/frida"
+          cd "$RUNNER_TEMP/frida"
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-core.git subprojects/frida-core
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-gum.git  subprojects/frida-gum
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-python.git subprojects/frida-python
+          git submodule update --init --depth 1 releng
+          echo "FRIDA_DIR=$RUNNER_TEMP/frida" >> "$GITHUB_ENV"
+
+      - name: 应用去特征补丁 (frida-core / frida-gum)
+        run: |
+          cp "$GITHUB_WORKSPACE/de-frida.py" "$FRIDA_DIR/de-frida.py"
+          python3 "$FRIDA_DIR/de-frida.py"
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-dev libpython3-dev python3-setuptools python3-wheel \
+            gperf bison flex gettext pkg-config cmake libtool autoconf automake
+
+      - name: 修复 pyconfig.h 路径
+        run: |
+          sudo mkdir -p /usr/lib/include/x86_64-linux-gnu
+          sudo ln -sf /usr/include/python3.12 /usr/lib/include/python3.12 2>/dev/null || true
+          sudo ln -sf /usr/include/x86_64-linux-gnu/python3.12 /usr/lib/include/x86_64-linux-gnu/python3.12 2>/dev/null || true
 
       - name: 构建 linux-x86_64 (客户端)
-        continue-on-error: true
         run: |
           cd "$FRIDA_DIR"
-          ./configure --without-prebuilds=sdk:host --disable-gadget --host=linux-x86_64
+          ./configure --host=linux-x86_64
           make
           mv build build-linux
 
-      - name: 收集产物
+      - name: 打包 python 客户端 wheel
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          for d in build-android build-linux; do
-            [ -d "$FRIDA_DIR/$d" ] || continue
-            find "$FRIDA_DIR/$d" -name 'frida-server*' -type f -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
-            find "$FRIDA_DIR/$d" -name 'frida-gadget*.so' -type f -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
-          done
-          ls -lh "$GITHUB_WORKSPACE/artifacts/"
+          SO=$(find "$FRIDA_DIR/build-linux" -name "_frida.abi3.so" -type f | head -1)
+          echo "使用 _frida.abi3.so: $SO"
+          if [ -z "$SO" ]; then echo "::error::找不到 _frida.abi3.so"; exit 1; fi
+          cd "$FRIDA_DIR/subprojects/frida-python"
+          FRIDA_EXTENSION="$SO" pip wheel --no-build-isolation -w "$GITHUB_WORKSPACE/wheels" --no-deps .
 
-      - name: 上传产物
+      - name: 上传 linux 客户端 wheel
         uses: actions/upload-artifact@v4
         with:
-          name: frida-defeatured
-          path: artifacts/
+          name: frida-linux-client-wheel
+          path: wheels/
           retention-days: 7

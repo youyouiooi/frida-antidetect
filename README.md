@@ -1,63 +1,68 @@
-# Frida 16.7.19 Defeatured (Anti-Detection) Build
+# Frida 16.7.19 去特征版（frida-server）
 
-HLuda-style source patches to strip Frida's detectable signatures, plus a GitHub Actions workflow that builds the de-featured `frida-server` for Android.
+一套已经去特征（HLuda 风格）的 **Android frida-server**，以及源码补丁和编译工具。
 
-> ⚠️ For authorized security research / red-team engagements only. Rebuild the client **and** the server from this source, or the D-Bus bus names won't match and a stock client won't connect.
+> ⚠️ 仅用于**授权的安全测试 / 红队演练**。
 
-## What it removes
+## 这个目录里有什么
 
-| Signature | Replaced with |
-|-----------|---------------|
-| Default port `27042` | `49374` |
-| Protocol string `frida:rpc` | `gsvc:rpc` |
-| D-Bus names `re.frida.*`, `/re/frida/*` | `re.gsvc.*`, `/re/gsvc/*` |
-| D-Bus auth reply `REJECTED` | `DENIED` |
-| Thread names `gum-js-loop` / `gmain` / `gdbus` / `pool-frida` | `js-loop` / `evtloop` / `ipcbus` |
-| `g_set_prgname("frida")` | `gsvc` |
-| SELinux types `frida_file` / `frida_memfd` | `gsvc_file` / `gsvc_memfd` |
-| Injector socket `frida:<package>` | `gsvc:<package>` |
-| Android helper package `re.frida` | `re.gsvc` |
+```
+frida-server            最终产物：去特征版 frida-server（arm64，root 设备用，30M）
+frida-server-raw        同上，未 strip 的版本（调试用，可忽略）
+frida-16.7.19-*.whl     ★ 配套客户端（去特征版 frida-python，pip 安装）
+README.md               本文件
+使用说明.md              ★ 怎么用（部署、连接、常见问题）
+魔改说明.md              改了什么 + 怎么自己编译
+de-frida.py             去特征补丁脚本（幂等）
+build.sh                Linux 一键编译脚本
+patches/                 glib 去特征补丁
+tools/                   helper dex 重生成工具
+.github/workflows/       GitHub Actions 编译流程
+```
 
-## Files
-
-- `de-frida.py` — idempotent de-signature patch (frida-core / frida-gum). Run `python3 de-frida.py --verify` to check residuals.
-- `patches/glib-defrida.patch` — glib de-signature patch (gmain / gdbus / REJECTED).
-- `tools/regenerate-helper-dex.{py,sh}` — regenerate + re-embed the Android helper dex (spawn mode only).
-- `build.sh` — local Linux build script.
-- `.github/workflows/build.yml` — GitHub Actions build (android frida-server + linux client).
-- `魔改说明.md` — full documentation (Chinese).
-
-## Build on GitHub Actions
-
-1. Push this repo to GitHub.
-2. **Actions → build-defeatured-frida → Run workflow**.
-3. Download `frida-defeatured` from **Summary → Artifacts** (contains `frida-server`).
-
-The workflow clones Frida 16.7.19, applies the patches, builds glib from source (`--without-prebuilds=sdk:host`), and produces the de-featured `frida-server`.
-
-## Usage
+## 30 秒上手
 
 ```bash
+# 电脑：先装配套客户端（去特征版 frida，Windows 用 win_amd64 / Linux 用 linux_x86_64）
+pip install frida-16.7.19-cp37-abi3-win_amd64.whl    # Windows
+pip install frida-tools
+
+# 设备（需 root）
 adb push frida-server /data/local/tmp/
 adb shell
 su
 mv /data/local/tmp/frida-server /data/local/tmp/fs
-chmod +x /data/local/tmp/fs
-/data/local/tmp/fs -l 0.0.0.0:8888 &   # default port is now 49374
-```
+chmod 755 /data/local/tmp/fs
+/data/local/tmp/fs -l 0.0.0.0:8888 &
 
-```bash
+# 电脑：连接
 adb forward tcp:8888 tcp:8888
-frida -H 127.0.0.1:8888 -f com.example.target   # spawn
-frida -H 127.0.0.1:8888 -n com.example.target    # attach
+frida -H 127.0.0.1:8888 -n com.example.app
 ```
 
-## Notes
+> 详细步骤、spawn/attach 区别、常见问题 → 看 **`使用说明.md`**。
 
-- The client and server must be rebuilt together from this source (D-Bus names changed).
-- `ptrace` anti-debug and inline-hook / CRC checks are runtime concerns, handled in your hook scripts — not by these source patches.
-- The helper dex must be regenerated for `-f` spawn mode; attach mode doesn't need it.
+## 去除了哪些特征
 
-## Reference
+| 特征 | 原值 | 改为 |
+|------|------|------|
+| 默认端口 | `27042` | `49374` |
+| 协议串 | `frida:rpc` | `gsvc:rpc` |
+| D-Bus 总线名 | `re.frida.*` | `re.gsvc.*` |
+| 线程名 | `gmain`/`gdbus`/`gum-js-loop`/`pool-frida` | `evtloop`/`ipcbus`/`js-loop` |
+| 进程名 | `frida` | `gsvc` |
 
-- 《Frida 常见检测与绕过 — Android 安全》(see `魔改说明.md`)
+完整清单见 **`魔改说明.md`**。
+
+## 已实测验证（OnePlus 8T / Android 13）
+
+- ✅ **attach + 原生 Hook + `Java.perform()` + CModule**：全部可用（Java bridge 已修好）
+- ✅ **目标 App `/proc/self/maps`**：无 `frida`/`gum` 字符串，agent memfd = `gsvc-agent-64.so`
+- ✅ **线程名**：`js-loop`/`ipcbus`/`evtloop`/`pool-gsvc`
+- ⚠️ **spawn / enumerateThreads**：在该设备上不可用，但**官方原版同样如此**（环境兼容问题，非去特征引入）
+
+## 重要提醒
+
+1. **frida-server 是 ELF 二进制，不是 APK**（详见 `使用说明.md`）。
+2. **客户端必须配套**：改了 D-Bus 名，官方 frida 客户端连不上，需用本仓库源码重编客户端。
+3. **运行时反调试**（ptrace、Inline Hook/CRC）不在此源码补丁范围内，需在你的 hook 脚本里处理。
