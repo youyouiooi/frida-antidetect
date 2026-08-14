@@ -1,0 +1,120 @@
+name: build-defeatured-frida
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ANDROID_NDK_VERSION: r25b
+  FRIDA_VERSION: "16.7.19"
+  GLIB_COMMIT: b9f6f85b99e98ae7e1cef633577458c818f7a836
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (补丁脚本 + 工具)
+        uses: actions/checkout@v4
+
+      - name: 拉取 frida 源码 + 子模块
+        run: |
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida.git "$RUNNER_TEMP/frida"
+          cd "$RUNNER_TEMP/frida"
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-core.git subprojects/frida-core
+          git clone --depth 1 --branch "$FRIDA_VERSION" https://github.com/frida/frida-gum.git  subprojects/frida-gum
+          git submodule update --init --depth 1 releng
+          echo "FRIDA_DIR=$RUNNER_TEMP/frida" >> "$GITHUB_ENV"
+
+      - name: 应用去特征补丁 (frida-core / frida-gum)
+        run: |
+          cp "$GITHUB_WORKSPACE/de-frida.py" "$FRIDA_DIR/de-frida.py"
+          python3 "$FRIDA_DIR/de-frida.py"
+          # helper 目录重命名
+          H="$FRIDA_DIR/subprojects/frida-core/src/droidy/helper"
+          [ -d "$H/re/frida" ] && mv "$H/re/frida" "$H/re/gsvc" || true
+
+      - name: 重新生成 Android helper dex (需要 SDK，在清理磁盘前做)
+        run: |
+          cp "$GITHUB_WORKSPACE/tools/regenerate-helper-dex.py" "$FRIDA_DIR/tools/regenerate-helper-dex.py"
+          cp "$GITHUB_WORKSPACE/tools/regenerate-helper-dex.sh" "$FRIDA_DIR/tools/regenerate-helper-dex.sh"
+          cd "$FRIDA_DIR"
+          bash tools/regenerate-helper-dex.sh || echo "::warning::helper dex 重生成失败（仅影响 spawn 模式）"
+
+      - name: 清理磁盘（helper dex 已生成，可安全删除 Android SDK/dotnet）
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          # 重置 ANDROID_HOME 到可写位置，供 setup-ndk 使用
+          echo "ANDROID_HOME=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+          df -h / | tail -1
+
+      - name: 给 glib 打去特征补丁 (meson wrap 子项目路径)
+        run: |
+          # glib 由 meson 的 glib.wrap 克隆到 $FRIDA_DIR/subprojects/glib（不是 deps 目录）
+          GLIB_COMMIT=$(grep -A4 '^\[glib\]' "$FRIDA_DIR/releng/deps.toml" | grep '^version' | sed 's/version = "\([0-9a-f]*\)"/\1/')
+          echo "glib commit: $GLIB_COMMIT"
+          GLIB_SRC="$FRIDA_DIR/subprojects/glib"
+          mkdir -p "$FRIDA_DIR/subprojects"
+          if [ ! -d "$GLIB_SRC/.git" ]; then
+            git clone --depth 1 https://github.com/frida/glib.git "$GLIB_SRC"
+            git -C "$GLIB_SRC" fetch --depth 1 origin "$GLIB_COMMIT"
+            git -C "$GLIB_SRC" checkout -q "$GLIB_COMMIT"
+          fi
+          # 直接 sed 字符串替换（不依赖补丁上下文）
+          sed -i 's/g_thread_new ("gmain"/g_thread_new ("evtloop"/' "$GLIB_SRC/glib/gmain.c"
+          sed -i 's/g_thread_new ("gdbus"/g_thread_new ("ipcbus"/' "$GLIB_SRC/gio/gdbusprivate.c"
+          sed -i 's/"REJECTED "/"DENIED "/g' "$GLIB_SRC/gio/gdbusauth.c"
+          # 强制校验
+          grep -q 'g_thread_new ("evtloop"' "$GLIB_SRC/glib/gmain.c" && echo "glib: evtloop OK"
+          grep -q 'g_thread_new ("ipcbus"' "$GLIB_SRC/gio/gdbusprivate.c" && echo "glib: ipcbus OK"
+          grep -q '"DENIED "' "$GLIB_SRC/gio/gdbusauth.c" && echo "glib: DENIED OK"
+
+      - name: 安装构建依赖 (python3-dev + 源码编译 deps 所需工具)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-dev libpython3-dev python3-setuptools python3-wheel \
+            gperf bison flex gettext pkg-config cmake libtool autoconf automake
+
+      - name: 安装 Android NDK (r25b) 并设置 ANDROID_NDK_ROOT
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
+
+      - name: 写入 ANDROID_NDK_ROOT
+        run: echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+
+      - name: 构建 android-arm64 (frida-server)
+        run: |
+          cd "$FRIDA_DIR"
+          ./configure --without-prebuilds=sdk:host --disable-gadget --host=android-arm64
+          make
+          mv build build-android
+
+      - name: 构建 linux-x86_64 (客户端)
+        continue-on-error: true
+        run: |
+          cd "$FRIDA_DIR"
+          ./configure --without-prebuilds=sdk:host --disable-gadget --host=linux-x86_64
+          make
+          mv build build-linux
+
+      - name: 收集产物
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          for d in build-android build-linux; do
+            [ -d "$FRIDA_DIR/$d" ] || continue
+            find "$FRIDA_DIR/$d" -name 'frida-server*' -type f -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
+            find "$FRIDA_DIR/$d" -name 'frida-gadget*.so' -type f -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
+          done
+          ls -lh "$GITHUB_WORKSPACE/artifacts/"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: frida-defeatured
+          path: artifacts/
+          retention-days: 7
