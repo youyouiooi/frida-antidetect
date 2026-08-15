@@ -155,16 +155,86 @@ jobs:
             exit 1
           fi
 
-      - name: 构建 android-arm64 (frida-server)
+      - name: 修复 gadget 的 minizip 依赖 (强制 subproject + 补 zlib.wrap)
+        run: |
+          # 背景: frida-gum/frida-core 的 minizip_dep 是 required:false, meson 不会 auto-fallback
+          #       到 wrap; 且 minizip-ng 内部需要 zlib (required:true), 但没有任何 zlib.wrap。
+          #       结果 gadget 编译缺 minizip/mz_strm.h。
+          # 修复: ① 把 minizip-ng.wrap 提到顶层 subprojects (meson 顶层搜索目录)
+          #       ② 补 zlib.wrap (frida/zlib 有 meson.build, 可作 subproject)
+          #       ③ 把 minizip 改成 required:true, 触发 meson auto-fallback 到 wrap
+          SP="$FRIDA_DIR/subprojects"
+          mkdir -p "$SP"
+          [ -f "$SP/frida-gum/subprojects/minizip-ng.wrap" ] && cp "$SP/frida-gum/subprojects/minizip-ng.wrap" "$SP/" || true
+          cat > "$SP/zlib.wrap" << 'EOF'
+          [wrap-git]
+          url = https://github.com/frida/zlib.git
+          revision = 171a3eacaea8b731ef1fc586e7777b77742e2a1d
+          depth = 1
+
+          [provide]
+          dependency_names = zlib
+          EOF
+          grep -q "dependency('minizip', required: true" "$SP/frida-gum/meson.build" || \
+            sed -i "s/dependency('minizip', required: false/dependency('minizip', required: true/" \
+              "$SP/frida-gum/meson.build" "$SP/frida-core/meson.build"
+          echo "minizip wrap: $(ls "$SP/minizip-ng.wrap" 2>/dev/null || echo MISSING)"
+          echo "zlib wrap: $(ls "$SP/zlib.wrap" 2>/dev/null || echo MISSING)"
+          grep -h "dependency('minizip'" "$SP/frida-gum/meson.build" "$SP/frida-core/meson.build"
+
+          # --- minizip-ng subproject 的 include 修复 ---
+          # 问题: ① minizip-ng 的 declare_dependency 没带 include_directories (frida-gum 找不到头)
+          #       ② frida-gum/gumelfmodule.c 用 <minizip/mz.h> 前缀, 而 minizip-ng 源码里头是平的
+          # 修复: ① 预克隆 minizip-ng 并给 declare_dependency 补 include_directories
+          #       ② gumelfmodule.c 的 5 个 include 去掉 minizip/ 前缀
+          MZ="$SP/minizip-ng"
+          if [ ! -d "$MZ/.git" ]; then
+            git clone --depth 1 https://github.com/frida/minizip-ng.git "$MZ"
+            git -C "$MZ" fetch --depth 1 origin dfc1ccc070ff7bb50726c80215cac515253a8ba0
+            git -C "$MZ" checkout -q dfc1ccc070ff7bb50726c80215cac515253a8ba0
+          fi
+          grep -q "include_directories: include_directories('.'), link_with: minizip" "$MZ/meson.build" || \
+            sed -i "s/minizip_dep = declare_dependency(link_with: minizip)/minizip_dep = declare_dependency(include_directories: include_directories('.'), link_with: minizip)/" "$MZ/meson.build"
+          grep -q 'include <mz.h>' "$SP/frida-gum/gum/gumelfmodule.c" || \
+            sed -i 's|<minizip/mz.h>|<mz.h>|; s|<minizip/mz_strm.h>|<mz_strm.h>|; s|<minizip/mz_strm_os.h>|<mz_strm_os.h>|; s|<minizip/mz_zip.h>|<mz_zip.h>|; s|<minizip/mz_zip_rw.h>|<mz_zip_rw.h>|' "$SP/frida-gum/gum/gumelfmodule.c"
+          # ① gadget.c(vala 生成) 和 gumelfmodule.c 都 include <minizip/*.h> 前缀,
+          #    但 minizip-ng 源码头是平的。创建 minizip/ 子目录(符号链接)让前缀 include 可解析。
+          #    注意: 链接目标必须用 ../ 前缀(相对 minizip/ 目录), 否则会指向自身造成无限循环。
+          mkdir -p "$MZ/minizip"
+          for h in "$MZ"/*.h; do ln -sf "../$(basename "$h")" "$MZ/minizip/$(basename "$h")"; done
+          # ② compat(32位) 构建的 minizip-ng 因 ZLIB_COMPAT 未定义而用 zlib-ng.h。
+          #    把 mz_strm_zlib.c 的 zlib-ng 分支强制成标准 zlib(注意 grep 要查 zlib-ng.h 是否存在,
+          #    不能查 zlib.h —— 原文件 else 分支本来就有 zlib.h)。
+          if grep -q '#  include "zlib-ng.h"' "$MZ/mz_strm_zlib.c"; then
+            sed -i 's|#  include "zlib-ng.h"|#  include "zlib.h"|; s|#  define ZLIB_PREFIX(x) zng_ ## x|#  define ZLIB_PREFIX(x) x|; s|   typedef zng_stream zlib_stream;|   typedef z_stream zlib_stream;|' "$MZ/mz_strm_zlib.c"
+          fi
+          echo "minizip-ng include fix: $(grep -c include_directories "$MZ/meson.build")"
+          echo "gumelfmodule flat include: $(grep -c 'include <mz.h>' "$SP/frida-gum/gum/gumelfmodule.c")"
+          echo "minizip/ subdir headers: $(ls "$MZ/minizip"/*.h 2>/dev/null | wc -l)"
+          echo "mz_strm_zlib zlib-ng removed: $(grep -c 'zlib-ng.h' "$MZ/mz_strm_zlib.c" || true)"
+
+      - name: 禁用 compat 构建 (绕开 compat minizip mz_crypt_sha 链接问题)
+        run: |
+          # compat 选项在 frida-core/meson.options (顶层 configure 不识别 --with-compat),
+          # 直接改其默认值为 disabled。compat(armv7 32位) 的 minizip-ng 有 mz_crypt_sha_* 链接
+          # 问题, 且目标只需要 arm64 server + gadget。禁用后 server 失去 32位注入支持, 不影响 arm64。
+          sed -i "s/value: \['auto'\],/value: ['disabled'],/" "$FRIDA_DIR/subprojects/frida-core/meson.options"
+          grep -A1 "option('compat'" "$FRIDA_DIR/subprojects/frida-core/meson.options" | grep "value" || echo "compat value not found"
+
+      - name: 构建 android-arm64 (frida-server + gadget)
         run: |
           cd "$FRIDA_DIR"
-          ./configure --without-prebuilds=sdk:host --disable-gadget --host=android-arm64
+          # 去掉 --disable-gadget: 需要同时产出 frida-gadget (minizip-ng 由 deps.toml 源码构建)
+          ./configure --without-prebuilds=sdk:host --host=android-arm64
           make
 
-      - name: 收集 frida-server 产物
+      - name: 收集 frida-server + gadget 产物
         run: |
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
           find "$FRIDA_DIR/build" -name 'frida-server*' -type f -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
+          # gadget 最终产物: frida-gadget.so (post-processed 已 strip, 是交付物)
+          #   注意别抓 libfrida-gadget-raw/modulated 中间体
+          find "$FRIDA_DIR/build" -name 'frida-gadget.so' -type f -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \; || true
           ls -lh "$GITHUB_WORKSPACE/artifacts/"
 
       - name: 上传 android 产物

@@ -81,6 +81,21 @@ REPLACEMENTS = [
     ("frida_dylib_range=",   "gsvc_dylib_range="),
     ("frida_gadget_config=", "gsvc_gadget_config="),
 
+    # --- gadget 专用（对抗银行 app 的附加特征）---
+    # 注1: lolcathost 是 TLS 连接 origin/SNI 的默认主机名, 出现在 gadget + server + client 共 7 处,
+    #      必须全部替换(客户端/服务端/gadget 用同一源码补丁, 保持一致, 否则 TLS 握手 origin 不匹配)
+    ("lolcathost",           "gsvchost"),
+    # 注2: gadget 的进程显示名 (enumerate_processes 里可见), 顺带去掉 frida 味
+    ('"Gadget"',             '"Gsvc"'),
+    # 注3: gadget 运行时错误串 + server 侧 gadget 相关路径/错误 (portal-client 嵌入 gadget, 必须改)
+    ("Emulated realm is not supported by frida-gadget",
+     "Emulated realm is not supported by gsvc-gadget"),
+    ("frida-gadget.so to use", "gsvc-gadget.so to use"),
+    ("frida-gadget.dylib to use", "gsvc-gadget.dylib to use"),
+    ("/data/local/tmp/frida-gadget-", "/data/local/tmp/gsvc-gadget-"),
+    # 注4: 覆盖 frida-gadget-tcp- 全部出现(线程名格式串 + fruity 的线程名匹配正则, 必须一致改)
+    ("frida-gadget-tcp-",    "gsvc-gadget-tcp-"),
+
     # --- Android 注入器抽象 unix socket 名 (frida:<package>) ---
     ('"frida:"',               '"gsvc:"'),
 
