@@ -26,17 +26,21 @@ import argparse
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # 参与替换的源码树（glib 单独处理，走 glib.wrap 补丁机制）
+# 注: 必须包含 frida-python! 其 frida/core.py 硬编码了 "frida:rpc" (客户端 RPC 收发标记),
+#     不 patch 会导致客户端与 server/agent 的 RPC 协议不匹配 (rpc.exports 挂起)。
 TREES = [
     os.path.join(ROOT, "subprojects", "frida-core"),
     os.path.join(ROOT, "subprojects", "frida-gum"),
+    os.path.join(ROOT, "subprojects", "frida-python"),
 ]
 
 GLIB_SRC = os.path.join(
     ROOT, "subprojects", "frida-gum", "subprojects", "glib-src")
 
 # 需要递归扫描的源码扩展名（二进制/资源文件不处理）
-EXTENSIONS = {".c", ".h", ".vala", ".js", ".py", ".meson", ".build",
-              ".rs", ".md", ".txt", ".cpp", ".cc", ".hpp", ".java"}
+EXTENSIONS = {".c", ".h", ".vala", ".js", ".ts", ".m", ".mm", ".plist",
+              ".xcent", ".py", ".meson", ".build", ".rs", ".md", ".txt",
+              ".cpp", ".cc", ".hpp", ".java"}
 
 # 无扩展名但也需要处理的文件名（如 Android helper 的 Makefile）
 BARE_FILENAMES = {"Makefile", "meson.build", "meson.options"}
